@@ -1,0 +1,21 @@
+[package]
+name = "toshi-pinned-http"
+version = "0.1.0"
+description = "HTTP and WebSocket client that connects only to the resolved addresses its caller admits, for SSRF-safe requests."
+keywords = ["http", "websocket", "ssrf", "dns", "client"]
+categories = ["web-programming::http-client", "web-programming::websocket", "network-programming"]
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+getrandom = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
