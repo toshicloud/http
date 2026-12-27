@@ -14,7 +14,7 @@ use reqwest::header::{
 };
 
 use super::hash::ws_accept_key;
-use crate::{PinnedPoolResolver, Stage, Waited, described, until};
+use crate::{PinnedPoolResolver, Stage, Waited, described, tls, until};
 
 /// An open socket: the upgraded connection, read through a buffer so a frame's bytes come a few at a time
 /// without a read each.
@@ -29,9 +29,9 @@ pub(crate) enum ConnectOutcome {
 }
 
 /// The upgrade's own client: HTTP/1.1 only, pinned to `pin`'s admitted addresses, its connect bound by `connect`.
-fn dialer(connect: Duration, pin: Arc<PinnedPoolResolver>) -> Result<reqwest::Client, reqwest::Error> {
+fn dialer(connect: Duration, pin: Arc<PinnedPoolResolver>) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .use_rustls_tls()
+        .use_preconfigured_tls(tls::config(&["http/1.1"])?)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -40,6 +40,7 @@ fn dialer(connect: Duration, pin: Arc<PinnedPoolResolver>) -> Result<reqwest::Cl
         .connect_timeout(connect)
         .dns_resolver(pin)
         .build()
+        .map_err(|error| described(&error))
 }
 
 /// A wait's stop or bound, passed on from a wait of another type.
@@ -66,7 +67,7 @@ pub(crate) async fn connect_ws(
     let pin = Arc::new(PinnedPoolResolver::new(host.to_owned(), admitted.to_vec()));
     let client = match until(tokio::task::spawn_blocking(move || dialer(connect, pin)), quit, bound).await {
         Waited::Done(Ok(Ok(client))) => client,
-        Waited::Done(Ok(Err(error))) => return Waited::Done(Err(described(&error))),
+        Waited::Done(Ok(Err(error))) => return Waited::Done(Err(error)),
         Waited::Done(Err(error)) => return Waited::Done(Err(format!("the client builder's thread: {error}"))),
         waited => return passed(waited),
     };

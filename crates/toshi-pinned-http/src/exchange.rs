@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use super::{
     BuildError, ClientPool, DnsCache, FULL, HTTP2_KEEP_ALIVE_INTERVAL, HTTP2_KEEP_ALIVE_TIMEOUT, LookupBudget, NAMED,
     POOL_IDLE_TIMEOUT, POOL_MAX_IDLE_PER_HOST, Part, PinnedPoolResolver, PoolKey, Records, Request, Resolver,
-    SendError, Slot, Stage, TICK, Timeouts,
+    SendError, Slot, Stage, TICK, Timeouts, tls,
 };
 
 /// Sets the send's flag when the caller is done with it, so its task stops at its next look.
@@ -220,12 +220,12 @@ pub(super) struct Attempt {
     pub(super) dns: Arc<DnsCache>,
 }
 
-/// The client's configuration, its connect bound by `connect`: rustls with the operating system's roots, HTTP/2
+/// The client's configuration, its connect bound by `connect`: rustls as `tls` configures it, HTTP/2
 /// multiplexing with adaptive window and keep-alive pings even while idle, automatic `gzip`/`zstd` decompression,
 /// bounded idle connection pooling, and no redirect, proxy, or retry.
-fn configured(connect: Duration) -> reqwest::ClientBuilder {
+fn configured(connect: Duration, tls: rustls::ClientConfig) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .use_rustls_tls()
+        .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .retry(reqwest::retry::never())
@@ -245,7 +245,8 @@ pub(super) fn build_pooled(
     connect: Duration,
     resolver: Arc<PinnedPoolResolver>,
 ) -> Result<reqwest::Client, BuildError> {
-    configured(connect).dns_resolver(resolver).build().map_err(|error| BuildError(described(&error)))
+    let tls = tls::config(&["h2", "http/1.1"]).map_err(BuildError)?;
+    configured(connect, tls).dns_resolver(resolver).build().map_err(|error| BuildError(described(&error)))
 }
 
 /// `error` and each of its sources, so a connection failure says why.

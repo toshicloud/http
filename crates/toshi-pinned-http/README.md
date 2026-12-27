@@ -13,7 +13,8 @@ the check, so a DNS answer that changes in between (DNS rebinding) can't move th
 - **Warm connections.** HTTP/1.1 and HTTP/2 connections are pooled per scheme, host, port and address.
 - **WebSocket turns.** A `ws` or `wss` send writes one text message and streams the replies, and can keep its socket for
   the next turn.
-- **rustls** with the operating system's root certificates, and `gzip` and `zstd` decompression.
+- **rustls** with the operating system's root certificates, read once per process when the first client is built, and
+  `gzip` and `zstd` decompression.
 
 ## Refusing an address
 

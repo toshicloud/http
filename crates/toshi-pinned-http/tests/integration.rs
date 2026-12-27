@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use toshi_pinned_http::{Client, Part, Request, Resolver, SendError, Stage, Timeouts};
 
+mod roots;
 mod ws;
 
 /// A loopback listener that nothing has connected to yet.
@@ -20,6 +21,32 @@ fn listener() -> TcpListener {
 
 fn url(listener: &TcpListener, path: &str) -> String {
     format!("http://127.0.0.1:{}{path}", listener.local_addr().unwrap().port())
+}
+
+/// The longest a test's server waits for a connection, or for the next bytes on one. A client may give up before it
+/// connects, so an unbounded wait here would hang the whole run.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The next connection on `listener`, its reads bounded by [`PATIENCE`]. Panics when none comes in that time.
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // macOS hands the listener's non-blocking mode on to the connection.
+                stream.set_nonblocking(false).unwrap();
+                // macOS refuses this on a connection its peer already closed, where no read waits anyway.
+                let _ = stream.set_read_timeout(Some(PATIENCE));
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no connection came in {PATIENCE:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
 }
 
 /// How many connections wait on `listener`, never accepted. Call it once its server thread, if any, is done.
@@ -37,7 +64,7 @@ fn waiting(listener: &TcpListener) -> usize {
 fn serve(listener: &TcpListener, pieces: Vec<String>) -> JoinHandle<String> {
     let listener = listener.try_clone().unwrap();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept(&listener);
         let request = read_request(&mut stream);
         for (index, piece) in pieces.iter().enumerate() {
             if index > 0 {
@@ -279,7 +306,7 @@ use std::time::Instant;
 fn serve_timed(listener: &TcpListener, pieces: Vec<(Duration, String)>) -> JoinHandle<String> {
     let listener = listener.try_clone().unwrap();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept(&listener);
         let request = read_request(&mut stream);
         for (pause, piece) in pieces {
             thread::sleep(pause);
@@ -327,8 +354,9 @@ fn a_reply_that_misses_its_header_bound_fails_at_the_header() {
     let target = url(&origin, "/v1");
     let fast = Timeouts { header: Duration::from_millis(100), ..Timeouts::default() };
     let request = Request { method: "GET", url: &target, headers: &[], body: &[], timeouts: fast };
+    let client = Client::new().unwrap();
     let started = Instant::now();
-    let (ended, parts) = send_with(&Client::new().unwrap(), &request, &anywhere, &|| false);
+    let (ended, parts) = send_with(&client, &request, &anywhere, &|| false);
     let elapsed = started.elapsed();
     match ended {
         Err(SendError::TimedOut(Stage::Header)) => {}
@@ -350,8 +378,9 @@ fn a_body_that_misses_its_chunk_bound_fails_at_the_chunk() {
     let target = url(&origin, "/v1");
     let fast = Timeouts { chunk: Duration::from_millis(100), ..Timeouts::default() };
     let request = Request { method: "GET", url: &target, headers: &[], body: &[], timeouts: fast };
+    let client = Client::new().unwrap();
     let started = Instant::now();
-    let (ended, _) = send_with(&Client::new().unwrap(), &request, &anywhere, &|| false);
+    let (ended, _) = send_with(&client, &request, &anywhere, &|| false);
     let elapsed = started.elapsed();
     match ended {
         Err(SendError::TimedOut(Stage::Chunk)) => {}
@@ -375,8 +404,9 @@ fn a_reply_that_misses_its_total_bound_fails_at_the_total() {
     let bounded =
         Timeouts { chunk: Duration::from_secs(5), total: Some(Duration::from_millis(250)), ..Timeouts::default() };
     let request = Request { method: "GET", url: &target, headers: &[], body: &[], timeouts: bounded };
+    let client = Client::new().unwrap();
     let started = Instant::now();
-    let (ended, _) = send_with(&Client::new().unwrap(), &request, &anywhere, &|| false);
+    let (ended, _) = send_with(&client, &request, &anywhere, &|| false);
     let elapsed = started.elapsed();
     match ended {
         Err(SendError::TimedOut(Stage::Total)) => {}
@@ -679,8 +709,9 @@ fn a_tls_handshake_that_never_answers_fails_at_the_connect_bound_and_its_twin_at
     let target = format!("https://127.0.0.1:{}/v1", origin.local_addr().unwrap().port());
     let tight = Timeouts { connect: Duration::from_millis(150), header: Duration::from_secs(5), ..Timeouts::default() };
     let request = Request { method: "GET", url: &target, headers: &[], body: &[], timeouts: tight };
+    let client = Client::new().unwrap();
     let started = Instant::now();
-    let (ended, parts) = send_with(&Client::new().unwrap(), &request, &anywhere, &|| false);
+    let (ended, parts) = send_with(&client, &request, &anywhere, &|| false);
     let elapsed = started.elapsed();
     match ended {
         Err(SendError::TimedOut(Stage::Connect)) => {}
@@ -691,7 +722,7 @@ fn a_tls_handshake_that_never_answers_fails_at_the_connect_bound_and_its_twin_at
     // Twin: a header bound inside the connect bound still bounds the whole wait for the head.
     let loose = Timeouts { connect: Duration::from_secs(5), header: Duration::from_millis(150), ..Timeouts::default() };
     let request = Request { timeouts: loose, ..request };
-    match send_with(&Client::new().unwrap(), &request, &anywhere, &|| false).0 {
+    match send_with(&client, &request, &anywhere, &|| false).0 {
         Err(SendError::TimedOut(Stage::Header)) => {}
         other => panic!("expected the header bound, got {other:?}"),
     }
@@ -1009,7 +1040,7 @@ fn a_cached_name_is_still_judged_by_admit_on_every_send() {
 fn serve_raw(listener: &TcpListener, raw: Vec<u8>) -> JoinHandle<String> {
     let listener = listener.try_clone().unwrap();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept(&listener);
         let request = read_request(&mut stream);
         stream.write_all(&raw).unwrap();
         stream.flush().unwrap();

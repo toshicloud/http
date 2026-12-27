@@ -14,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use toshi_pinned_http::{Client, Part, Request, Resolver, SendError, Timeouts, WsControlHeaders, WsOptions};
 
-use super::{anywhere, listener, read_request, reply, serve, status_and_header, waiting};
+use super::{accept, anywhere, listener, read_request, reply, serve, status_and_header, waiting};
 
 const GO: &[u8] = br#"{"type":"go"}"#;
 const DELTA: &str = r#"{"type":"delta"}"#;
@@ -179,7 +179,7 @@ fn script(listener: &TcpListener, steps: Vec<Step>) -> JoinHandle<Seen> {
         for step in steps {
             match step {
                 Step::Accept => {
-                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut stream = accept(&listener);
                     seen.heads.push(upgrade(&mut stream));
                     conns.push(Some(stream));
                 }
@@ -232,7 +232,7 @@ fn on_one<T: Send + 'static>(
 ) -> JoinHandle<T> {
     let listener = listener.try_clone().unwrap();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept(&listener);
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         serve(&mut stream)
     })

@@ -18,6 +18,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::oneshot;
 
 mod dns;
+mod tls;
 mod ws;
 
 mod exchange;
@@ -286,7 +287,8 @@ fn shared_runtime() -> Result<tokio::runtime::Handle, BuildError> {
     }
 }
 
-/// Verifies once per process that the TLS backend and OS root certificates initialize cleanly.
+/// Verifies once per process that the TLS backend and OS root certificates initialize cleanly. It also loads those
+/// roots before any send starts, so no send's bounds pay for it.
 fn verify_tls_once() -> Result<(), BuildError> {
     static VERIFIED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     match VERIFIED.get_or_init(|| {
@@ -300,12 +302,12 @@ fn verify_tls_once() -> Result<(), BuildError> {
 }
 
 /// An HTTP and WebSocket client that connects only to addresses its caller admitted, configured one way for every
-/// send: TLS runs on rustls and trusts the operating system's root certificates; HTTP/2 multiplexing, `gzip`/`zstd`
-/// decompression and IP-pinned connection pooling keep warm connections keyed by `(connect, scheme, host, port, ip)`
-/// so a send only ever reuses a connection to an IP its own caller admitted. A redirect is never followed, so a `3xx`
-/// is a reply like any other and the caller decides on the next host. No proxy is used, since a proxy would connect
-/// to addresses the caller never checked. Nothing is retried, so a `429` or a refused stream reaches the caller as it
-/// came.
+/// send: TLS runs on rustls and trusts the operating system's root certificates, read once per process when the first
+/// client is built; HTTP/2 multiplexing, `gzip`/`zstd` decompression and IP-pinned connection pooling keep warm
+/// connections keyed by `(connect, scheme, host, port, ip)` so a send only ever reuses a connection to an IP its own
+/// caller admitted. A redirect is never followed, so a `3xx` is a reply like any other and the caller decides on the
+/// next host. No proxy is used, since a proxy would connect to addresses the caller never checked. Nothing is retried,
+/// so a `429` or a refused stream reaches the caller as it came.
 #[derive(Clone)]
 pub struct Client {
     resolver: Arc<dyn Resolver>,
