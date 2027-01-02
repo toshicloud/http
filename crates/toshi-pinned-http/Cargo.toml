@@ -1,6 +1,6 @@
 [package]
 name = "toshi-pinned-http"
-version = "0.1.0"
+version = "0.2.0"
 description = "HTTP and WebSocket client that connects only to the resolved addresses its caller admits, for SSRF-safe requests."
 keywords = ["http", "websocket", "ssrf", "dns", "client"]
 categories = ["web-programming::http-client", "web-programming::websocket", "network-programming"]
