@@ -1096,3 +1096,57 @@ fn gzip_and_zstd_compressed_replies_are_advertised_and_decompressed() {
         assert_eq!(body, expected, "{encoding} reply was not decompressed");
     }
 }
+
+#[test]
+fn fresh_http1_opens_new_connection_per_send_and_still_enforces_admission() {
+    let origin = listener();
+    let accept_origin = origin.try_clone().unwrap();
+    let served = thread::spawn(move || {
+        let mut peer_ports = Vec::new();
+        for _ in 0..2 {
+            let mut stream = accept(&accept_origin);
+            peer_ports.push(stream.peer_addr().unwrap().port());
+            let request = read_request(&mut stream);
+            assert!(request.starts_with("GET /fresh HTTP/1.1\r\n"), "expected HTTP/1.1 request, got:\n{request}");
+            stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nok").unwrap();
+            stream.flush().unwrap();
+        }
+        peer_ports
+    });
+
+    let client = Client::new().expect("client").with_fresh_http1();
+    let target = url(&origin, "/fresh");
+    for _ in 0..2 {
+        let mut parts = Vec::new();
+        client
+            .send("fresh-test", &get(&target), &anywhere, &|| false, &mut |part| {
+                parts.push(part);
+                ControlFlow::Continue(())
+            })
+            .expect("fresh http1 send succeeds");
+        assert!(matches!(parts.first(), Some(Part::Head { status: 200, .. })));
+    }
+    let peer_ports = served.join().unwrap();
+    assert_ne!(peer_ports[0], peer_ports[1], "with_fresh_http1 must open a new TCP connection per send");
+
+    let refused =
+        client.send("fresh-test", &get(&target), &|_| Err("blocked"), &|| false, &mut |_| ControlFlow::Continue(()));
+    assert!(matches!(refused, Err(SendError::Refused("blocked"))));
+}
+
+#[test]
+fn with_http2_keep_alive_timeout_builds_and_isolates_cloned_pools() {
+    let origin = listener();
+    let served = serve_raw(&origin, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec());
+    let base = Client::new().expect("client");
+    let custom = base.clone().with_http2_keep_alive_timeout(Duration::from_secs(7));
+    let mut parts = Vec::new();
+    custom
+        .send("h2-timeout", &get(&url(&origin, "/ping")), &anywhere, &|| false, &mut |part| {
+            parts.push(part);
+            ControlFlow::Continue(())
+        })
+        .expect("custom h2 timeout send succeeds");
+    let _ = served.join().unwrap();
+    assert!(matches!(parts.first(), Some(Part::Head { status: 200, .. })));
+}

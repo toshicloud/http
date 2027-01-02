@@ -16,9 +16,9 @@ use reqwest::{Method, Url};
 use tokio::sync::oneshot;
 
 use super::{
-    BuildError, ClientPool, DnsCache, FULL, HTTP2_KEEP_ALIVE_INTERVAL, HTTP2_KEEP_ALIVE_TIMEOUT, LookupBudget, NAMED,
-    POOL_IDLE_TIMEOUT, POOL_MAX_IDLE_PER_HOST, Part, PinnedPoolResolver, PoolKey, Records, Request, Resolver,
-    SendError, Slot, Stage, TICK, Timeouts, tls,
+    BuildError, ClientPool, DnsCache, FULL, HTTP2_KEEP_ALIVE_INTERVAL, LookupBudget, NAMED, POOL_IDLE_TIMEOUT,
+    POOL_MAX_IDLE_PER_HOST, Part, PinnedPoolResolver, PoolKey, Records, Request, Resolver, SendError, Slot, Stage,
+    TCP_KEEPALIVE, TICK, Timeouts, tls,
 };
 
 /// Sets the send's flag when the caller is done with it, so its task stops at its next look.
@@ -38,7 +38,20 @@ pub(super) async fn exchange(
     permit: oneshot::Receiver<Vec<SocketAddr>>,
     cancelled: Arc<AtomicBool>,
 ) {
-    let Attempt { caller, url, request, started, timeouts, pools, resolver, lookups, dns } = attempt;
+    let Attempt {
+        caller,
+        url,
+        request,
+        started,
+        timeouts,
+        pools,
+        resolver,
+        lookups,
+        dns,
+        http2_keep_alive_timeout,
+        fresh_http1,
+        tls_sessions,
+    } = attempt;
     let quit = || cancelled.load(Ordering::Relaxed);
     let quit: &(dyn Fn() -> bool + Sync) = &quit;
     let total = timeouts.total.and_then(|total| started.checked_add(total)).map(|at| (at, Stage::Total));
@@ -103,14 +116,20 @@ pub(super) async fn exchange(
     };
     let scheme = url.scheme().to_ascii_lowercase();
     // Sticky warm IP: when any admitted address already has a pooled client, the most recently used one wins over
-    // the resolver's order, so a CDN rotating its records keeps reusing the warm connection.
-    let (http, deferred_pin) = match pools.get_matching(timeouts.connect, &scheme, &host_lower, port, &admitted) {
+    // the resolver's order, so a CDN rotating its records keeps reusing the warm connection. Fresh HTTP/1.1 escape
+    // sends skip the pool entirely so they never reuse a wedged connection.
+    let cached =
+        if fresh_http1 { None } else { pools.get_matching(timeouts.connect, &scheme, &host_lower, port, &admitted) };
+    let (http, deferred_pin) = match cached {
         Some(cached) => (cached, None),
         None => {
             let pin_resolver = Arc::new(PinnedPoolResolver::new(host.clone(), admitted.clone()));
             let build_resolver = Arc::clone(&pin_resolver);
             let connect = timeouts.connect;
-            let build_task = tokio::task::spawn_blocking(move || build_pooled(connect, build_resolver));
+            let sessions = Some(Arc::clone(&tls_sessions));
+            let build_task = tokio::task::spawn_blocking(move || {
+                build_pooled(connect, http2_keep_alive_timeout, fresh_http1, sessions, build_resolver)
+            });
             let built = match until(build_task, quit, first(head, total)).await {
                 Waited::Stopped => return,
                 Waited::TimedOut(stage) => {
@@ -127,7 +146,9 @@ pub(super) async fn exchange(
                     return;
                 }
             };
-            if admitted.len() == 1 {
+            if fresh_http1 {
+                (built, None)
+            } else if admitted.len() == 1 {
                 let key = PoolKey { connect: timeouts.connect, scheme, host: host_lower, port, ip: admitted[0].ip() };
                 (pools.get_or_insert(key, built), None)
             } else {
@@ -218,35 +239,57 @@ pub(super) struct Attempt {
     pub(super) resolver: Arc<dyn Resolver>,
     pub(super) lookups: Arc<LookupBudget>,
     pub(super) dns: Arc<DnsCache>,
+    pub(super) http2_keep_alive_timeout: Duration,
+    pub(super) fresh_http1: bool,
+    pub(super) tls_sessions: Arc<dyn rustls::client::ClientSessionStore>,
 }
 
-/// The client's configuration, its connect bound by `connect`: rustls as `tls` configures it, HTTP/2
-/// multiplexing with adaptive window and keep-alive pings even while idle, automatic `gzip`/`zstd` decompression,
-/// bounded idle connection pooling, and no redirect, proxy, or retry.
-fn configured(connect: Duration, tls: rustls::ClientConfig) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+/// The client's configuration, its connect bound by `connect`: rustls as `tls` configures it, `TCP_NODELAY`,
+/// TCP keep-alive probes, automatic `gzip`/`zstd` decompression, no redirect, proxy, or retry, and either bounded
+/// HTTP/2+HTTP/1.1 pooling or a fresh pool-less HTTP/1.1 connection when `fresh_http1` is set.
+fn configured(
+    connect: Duration,
+    http2_keep_alive_timeout: Duration,
+    fresh_http1: bool,
+    tls: rustls::ClientConfig,
+) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .retry(reqwest::retry::never())
         .gzip(true)
         .zstd(true)
-        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .http2_adaptive_window(true)
-        .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
-        .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
-        .http2_keep_alive_while_idle(true)
-        .connect_timeout(connect)
+        .tcp_nodelay(true)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .connect_timeout(connect);
+    if fresh_http1 {
+        builder.http1_only().pool_max_idle_per_host(0)
+    } else {
+        builder
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(http2_keep_alive_timeout)
+            .http2_keep_alive_while_idle(true)
+    }
 }
 
-/// Build an IP-pinned pooled client with `resolver`, which replays only addresses the send admitted.
+/// Build an IP-pinned client with `resolver`, which replays only addresses the send admitted.
 pub(super) fn build_pooled(
     connect: Duration,
+    http2_keep_alive_timeout: Duration,
+    fresh_http1: bool,
+    tls_sessions: Option<Arc<dyn rustls::client::ClientSessionStore>>,
     resolver: Arc<PinnedPoolResolver>,
 ) -> Result<reqwest::Client, BuildError> {
-    let tls = tls::config(&["h2", "http/1.1"]).map_err(BuildError)?;
-    configured(connect, tls).dns_resolver(resolver).build().map_err(|error| BuildError(described(&error)))
+    let protocols: &[&str] = if fresh_http1 { &["http/1.1"] } else { &["h2", "http/1.1"] };
+    let tls = tls::config(protocols, tls_sessions).map_err(BuildError)?;
+    configured(connect, http2_keep_alive_timeout, fresh_http1, tls)
+        .dns_resolver(resolver)
+        .build()
+        .map_err(|error| BuildError(described(&error)))
 }
 
 /// `error` and each of its sources, so a connection failure says why.

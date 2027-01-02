@@ -250,6 +250,8 @@ struct Turn {
     delivery: Arc<WsDelivery>,
     /// The names the turn's control headers go by.
     control: Arc<WsControlHeaders>,
+    /// Shared TLS session-ticket store from the owning client.
+    tls_sessions: Arc<dyn rustls::client::ClientSessionStore>,
 }
 
 impl Turn {
@@ -325,6 +327,7 @@ impl Turn {
             dns: Arc::clone(&client.dns),
             delivery: Arc::default(),
             control: Arc::clone(control),
+            tls_sessions: Arc::clone(&client.tls_sessions),
         })
     }
 
@@ -451,7 +454,17 @@ async fn opened(
         let mut conn = match pooled.take() {
             Some(conn) => conn,
             None => {
-                match handshake::connect_ws(&turn.upgrade, host, admitted, turn.timeouts.connect, quit, bound).await {
+                match handshake::connect_ws(
+                    &turn.upgrade,
+                    host,
+                    admitted,
+                    turn.timeouts.connect,
+                    Arc::clone(&turn.tls_sessions),
+                    quit,
+                    bound,
+                )
+                .await
+                {
                     Waited::Done(Ok(ConnectOutcome::Upgraded { stream, remote_ip })) => {
                         PooledWs::new(stream, remote_ip, turn.pool.next_generation(), Instant::now())
                     }

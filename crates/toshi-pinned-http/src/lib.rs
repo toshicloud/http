@@ -51,12 +51,15 @@ pub(crate) const POOL_MAX_IDLE_PER_HOST: usize = 8;
 /// How long an idle pooled connection stays open before eviction.
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long a TCP socket sits idle before OS keep-alive probes check whether the peer is still reachable.
+pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
 /// How often an HTTP/2 connection, idle or not, pings its peer to detect dead links and keep NAT and load-balancer
 /// state warm between sends.
 pub(crate) const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
-/// How long an HTTP/2 keep-alive ping waits for a pong before closing the connection.
-pub(crate) const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default bound an HTTP/2 keep-alive ping waits for a pong before closing a dead connection.
+pub(crate) const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most IP-pinned pooled clients kept per [`Client`] in LRU order; evicting the oldest closes its idle
 /// connections and bounds file descriptors and memory across many distinct origins.
@@ -292,9 +295,15 @@ fn shared_runtime() -> Result<tokio::runtime::Handle, BuildError> {
 fn verify_tls_once() -> Result<(), BuildError> {
     static VERIFIED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     match VERIFIED.get_or_init(|| {
-        build_pooled(CONNECT, Arc::new(PinnedPoolResolver::new(String::new(), Vec::new())))
-            .map(|_| ())
-            .map_err(|error| error.0)
+        build_pooled(
+            CONNECT,
+            HTTP2_KEEP_ALIVE_TIMEOUT,
+            false,
+            None,
+            Arc::new(PinnedPoolResolver::new(String::new(), Vec::new())),
+        )
+        .map(|_| ())
+        .map_err(|error| error.0)
     }) {
         Ok(()) => Ok(()),
         Err(error) => Err(BuildError(error.clone())),
@@ -323,6 +332,12 @@ pub struct Client {
     ws_pool: Arc<ws::WsPool>,
     /// The names of the headers that steer a WebSocket turn and describe its reply.
     ws_control: Arc<WsControlHeaders>,
+    /// How long an HTTP/2 keep-alive ping waits for a pong before closing the connection.
+    http2_keep_alive_timeout: Duration,
+    /// Whether HTTP sends bypass connection pooling and force a fresh HTTP/1.1 connection per attempt.
+    fresh_http1: bool,
+    /// TLS session-ticket store shared across this client's clones, pooled origins, and reconnects.
+    tls_sessions: Arc<dyn rustls::client::ClientSessionStore>,
 }
 
 impl fmt::Debug for Client {
@@ -370,6 +385,9 @@ impl Client {
             dns: Arc::new(DnsCache::new(Duration::ZERO)),
             ws_pool: Arc::default(),
             ws_control: Arc::default(),
+            http2_keep_alive_timeout: HTTP2_KEEP_ALIVE_TIMEOUT,
+            fresh_http1: false,
+            tls_sessions: tls::session_store(),
         })
     }
 
@@ -378,6 +396,27 @@ impl Client {
     #[must_use]
     pub fn with_dns_cache_ttl(mut self, ttl: Duration) -> Self {
         self.dns = Arc::new(DnsCache::new(ttl));
+        self
+    }
+
+    /// This client with an explicit HTTP/2 keep-alive ping pong timeout (default: 5 seconds). Starts with a fresh
+    /// connection pool so existing pooled clones keep their previous timeout.
+    #[must_use]
+    pub fn with_http2_keep_alive_timeout(mut self, timeout: Duration) -> Self {
+        if self.http2_keep_alive_timeout != timeout {
+            self.http2_keep_alive_timeout = timeout;
+            self.pools = Arc::default();
+        }
+        self
+    }
+
+    /// This client configured to open a fresh, pool-less HTTP/1.1 connection (`pool_max_idle_per_host(0)`, ALPN
+    /// `http/1.1`) for every HTTP send while preserving IP-pinned SSRF admission and shared TLS session tickets.
+    /// Intended for fast retry lanes escaping a wedged or broken pooled HTTP/2 connection.
+    #[must_use]
+    pub fn with_fresh_http1(mut self) -> Self {
+        self.fresh_http1 = true;
+        self.pools = Arc::default();
         self
     }
 
@@ -456,6 +495,9 @@ impl Client {
             resolver: Arc::clone(&self.resolver),
             lookups: Arc::clone(&self.lookups),
             dns: Arc::clone(&self.dns),
+            http2_keep_alive_timeout: self.http2_keep_alive_timeout,
+            fresh_http1: self.fresh_http1,
+            tls_sessions: Arc::clone(&self.tls_sessions),
         };
         // The send's task stops at its next look once the caller is done with it, however `deliver` ended.
         let _cancel = Cancel(Arc::clone(&cancelled));
@@ -543,6 +585,26 @@ mod tests {
     #[test]
     fn the_client_builds_on_rustls_with_the_operating_systems_roots() {
         Client::new().expect("the client builds");
+    }
+
+    #[test]
+    fn tls_session_store_is_shared_per_client_and_isolated_across_clients() {
+        let first = Client::new().expect("first client");
+        let second = Client::new().expect("second client");
+        assert!(
+            !Arc::ptr_eq(&first.tls_sessions, &second.tls_sessions),
+            "distinct Client::new instances must not share TLS session tickets"
+        );
+        let cloned = first.clone();
+        assert!(Arc::ptr_eq(&first.tls_sessions, &cloned.tls_sessions));
+        let fresh = first.clone().with_fresh_http1();
+        assert!(Arc::ptr_eq(&first.tls_sessions, &fresh.tls_sessions));
+        assert!(fresh.fresh_http1);
+        let same_timeout = first.clone().with_http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
+        assert!(Arc::ptr_eq(&first.pools, &same_timeout.pools));
+        let custom_timeout = first.clone().with_http2_keep_alive_timeout(Duration::from_secs(7));
+        assert!(Arc::ptr_eq(&first.tls_sessions, &custom_timeout.tls_sessions));
+        assert!(!Arc::ptr_eq(&first.pools, &custom_timeout.pools));
     }
 
     /// A header the client can't build is named by its place and a short, escaped head of its name, never a

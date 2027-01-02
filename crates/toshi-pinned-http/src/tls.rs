@@ -5,17 +5,32 @@
 
 use std::sync::{Arc, OnceLock};
 
-use rustls::client::Resumption;
+use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
 use rustls::crypto::{CryptoProvider, ring};
 use rustls::{ClientConfig, RootCertStore};
 
+/// How many TLS session tickets one [`Client`](super::Client) remembers across reconnects and origins.
+const TLS_SESSION_CACHE_CAPACITY: usize = 256;
+
+/// A fresh per-[`Client`](super::Client) TLS session-ticket store shared across its clones and pooled origins.
+pub(crate) fn session_store() -> Arc<dyn ClientSessionStore> {
+    Arc::new(ClientSessionMemoryCache::new(TLS_SESSION_CACHE_CAPACITY))
+}
+
 /// The TLS configuration of one new client that offers `protocols`, most preferred first. It shares the process's roots
-/// and keeps its own session tickets, so no client resumes a session another one opened.
-pub(crate) fn config(protocols: &[&str]) -> Result<ClientConfig, String> {
+/// and resumes TLS sessions through `sessions` when supplied, keeping distinct [`Client`](super::Client) instances
+/// isolated while letting reconnects and pooled origins within one client reuse TLS tickets.
+pub(crate) fn config(
+    protocols: &[&str],
+    sessions: Option<Arc<dyn ClientSessionStore>>,
+) -> Result<ClientConfig, String> {
     static LOADED: OnceLock<Result<ClientConfig, String>> = OnceLock::new();
     let mut config = LOADED.get_or_init(load).clone()?;
     config.alpn_protocols = protocols.iter().map(|protocol| protocol.as_bytes().to_vec()).collect();
-    config.resumption = Resumption::default();
+    config.resumption = match sessions {
+        Some(store) => Resumption::store(store),
+        None => Resumption::default(),
+    };
     Ok(config)
 }
 
