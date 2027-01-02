@@ -1137,16 +1137,31 @@ fn fresh_http1_opens_new_connection_per_send_and_still_enforces_admission() {
 #[test]
 fn with_http2_keep_alive_timeout_builds_and_isolates_cloned_pools() {
     let origin = listener();
-    let served = serve_raw(&origin, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_vec());
+    let accept_origin = origin.try_clone().unwrap();
+    let served = thread::spawn(move || {
+        let mut peer_ports = Vec::new();
+        for _ in 0..2 {
+            let mut stream = accept(&accept_origin);
+            peer_ports.push(stream.peer_addr().unwrap().port());
+            let _ = read_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nok").unwrap();
+            stream.flush().unwrap();
+        }
+        peer_ports
+    });
     let base = Client::new().expect("client");
     let custom = base.clone().with_http2_keep_alive_timeout(Duration::from_secs(7));
-    let mut parts = Vec::new();
-    custom
-        .send("h2-timeout", &get(&url(&origin, "/ping")), &anywhere, &|| false, &mut |part| {
-            parts.push(part);
-            ControlFlow::Continue(())
-        })
-        .expect("custom h2 timeout send succeeds");
-    let _ = served.join().unwrap();
-    assert!(matches!(parts.first(), Some(Part::Head { status: 200, .. })));
+    let target = url(&origin, "/ping");
+    for client in [&base, &custom] {
+        let mut parts = Vec::new();
+        client
+            .send("h2-timeout", &get(&target), &anywhere, &|| false, &mut |part| {
+                parts.push(part);
+                ControlFlow::Continue(())
+            })
+            .expect("send succeeds");
+        assert!(matches!(parts.first(), Some(Part::Head { status: 200, .. })));
+    }
+    let peer_ports = served.join().unwrap();
+    assert_ne!(peer_ports[0], peer_ports[1], "custom HTTP/2 keep-alive timeout must not reuse base client's pool");
 }

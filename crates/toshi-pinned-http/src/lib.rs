@@ -51,8 +51,9 @@ pub(crate) const POOL_MAX_IDLE_PER_HOST: usize = 8;
 /// How long an idle pooled connection stays open before eviction.
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How long a TCP socket sits idle before OS keep-alive probes check whether the peer is still reachable.
-pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// How long a TCP socket sits idle before OS keep-alive probes check whether the peer is still reachable
+/// (explicitly pinning reqwest's 15-second probe interval against future upstream default changes).
+pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// How often an HTTP/2 connection, idle or not, pings its peer to detect dead links and keep NAT and load-balancer
 /// state warm between sends.
@@ -399,12 +400,15 @@ impl Client {
         self
     }
 
-    /// This client with an explicit HTTP/2 keep-alive ping pong timeout (default: 5 seconds). Starts with a fresh
-    /// connection pool so existing pooled clones keep their previous timeout.
+    /// This client with an explicit HTTP/2 keep-alive ping pong timeout (default: 5 seconds). A zero duration
+    /// resets to the 5-second default so idle HTTP/2 connections are never torn down before a pong can return.
+    /// Starts with a fresh connection pool only when the effective timeout changes, so existing pooled clones keep
+    /// their previous timeout.
     #[must_use]
     pub fn with_http2_keep_alive_timeout(mut self, timeout: Duration) -> Self {
-        if self.http2_keep_alive_timeout != timeout {
-            self.http2_keep_alive_timeout = timeout;
+        let effective = if timeout.is_zero() { HTTP2_KEEP_ALIVE_TIMEOUT } else { timeout };
+        if self.http2_keep_alive_timeout != effective {
+            self.http2_keep_alive_timeout = effective;
             self.pools = Arc::default();
         }
         self
@@ -602,9 +606,16 @@ mod tests {
         assert!(fresh.fresh_http1);
         let same_timeout = first.clone().with_http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
         assert!(Arc::ptr_eq(&first.pools, &same_timeout.pools));
+        let zero_timeout = first.clone().with_http2_keep_alive_timeout(Duration::ZERO);
+        assert_eq!(zero_timeout.http2_keep_alive_timeout, HTTP2_KEEP_ALIVE_TIMEOUT);
+        assert!(Arc::ptr_eq(&first.pools, &zero_timeout.pools));
         let custom_timeout = first.clone().with_http2_keep_alive_timeout(Duration::from_secs(7));
+        assert_eq!(custom_timeout.http2_keep_alive_timeout, Duration::from_secs(7));
         assert!(Arc::ptr_eq(&first.tls_sessions, &custom_timeout.tls_sessions));
         assert!(!Arc::ptr_eq(&first.pools, &custom_timeout.pools));
+        let reset_zero = custom_timeout.clone().with_http2_keep_alive_timeout(Duration::ZERO);
+        assert_eq!(reset_zero.http2_keep_alive_timeout, HTTP2_KEEP_ALIVE_TIMEOUT);
+        assert!(!Arc::ptr_eq(&custom_timeout.pools, &reset_zero.pools));
     }
 
     /// A header the client can't build is named by its place and a short, escaped head of its name, never a
