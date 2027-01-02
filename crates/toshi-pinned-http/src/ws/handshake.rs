@@ -29,13 +29,19 @@ pub(crate) enum ConnectOutcome {
 }
 
 /// The upgrade's own client: HTTP/1.1 only, pinned to `pin`'s admitted addresses, its connect bound by `connect`.
-fn dialer(connect: Duration, pin: Arc<PinnedPoolResolver>) -> Result<reqwest::Client, String> {
+fn dialer(
+    connect: Duration,
+    tls_sessions: Arc<dyn rustls::client::ClientSessionStore>,
+    pin: Arc<PinnedPoolResolver>,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .use_preconfigured_tls(tls::config(&["http/1.1"])?)
+        .use_preconfigured_tls(tls::config(&["http/1.1"], Some(tls_sessions))?)
         .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .retry(reqwest::retry::never())
+        .tcp_nodelay(true)
+        .tcp_keepalive(crate::TCP_KEEPALIVE)
         .pool_max_idle_per_host(0)
         .connect_timeout(connect)
         .dns_resolver(pin)
@@ -61,11 +67,13 @@ pub(crate) async fn connect_ws(
     host: &str,
     admitted: &[SocketAddr],
     connect: Duration,
+    tls_sessions: Arc<dyn rustls::client::ClientSessionStore>,
     quit: &(dyn Fn() -> bool + Sync),
     bound: Option<(Instant, Stage)>,
 ) -> Waited<Result<ConnectOutcome, String>> {
     let pin = Arc::new(PinnedPoolResolver::new(host.to_owned(), admitted.to_vec()));
-    let client = match until(tokio::task::spawn_blocking(move || dialer(connect, pin)), quit, bound).await {
+    let client = match until(tokio::task::spawn_blocking(move || dialer(connect, tls_sessions, pin)), quit, bound).await
+    {
         Waited::Done(Ok(Ok(client))) => client,
         Waited::Done(Ok(Err(error))) => return Waited::Done(Err(error)),
         Waited::Done(Err(error)) => return Waited::Done(Err(format!("the client builder's thread: {error}"))),
